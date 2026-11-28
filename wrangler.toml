@@ -11,7 +11,7 @@ binding = "ASSETS"
 # The id is filled in by: npx wrangler kv namespace create DATA
 [[kv_namespaces]]
 binding = "DATA"
-id = "REPLACE_WITH_KV_ID"
+id = "595f4cc649a943118006b01ed7787d12"
 
 [vars]
 # Public half of the notification key (safe to share). Private half is a secret.
