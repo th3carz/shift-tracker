@@ -1,11 +1,15 @@
 'use strict';
 
 /* =========================================================
-   Shift Tracker: offline time tracking for two bosses.
-   All data lives in this phone's browser storage.
+   Punchcard: offline time tracking for two bosses.
+   Hours live in this phone's browser storage. The optional
+   texting server (Cloudflare Worker) sends texts through
+   Twilio and passes along your bosses' replies.
    ========================================================= */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '2.0.0';
+const TOKEN_KEY = 'punchcard.token';
+const SEND_DELAY = 10000; // clock-out texts wait 10s so you can undo
 const STORE_KEY = 'shiftTracker.v1';
 const DEFAULT_RATE = 15;
 const COLORS = ['#30d158', '#0a84ff', '#ff9f0a', '#bf5af2', '#ff375f', '#5ac8fa', '#ffcc00', '#8e8e93'];
@@ -21,20 +25,31 @@ function defaultState() {
     hideInstallHint: false,
     lastBackupAt: null,
     bosses: [
-      { id: uid(), name: 'Boss 1', phone: '', rate: DEFAULT_RATE, color: COLORS[0], configured: false },
-      { id: uid(), name: 'Boss 2', phone: '', rate: DEFAULT_RATE, color: COLORS[1], configured: false },
+      { id: uid(), name: 'Boss 1', phone: '', rate: DEFAULT_RATE, color: COLORS[0], configured: false, autoText: true },
+      { id: uid(), name: 'Boss 2', phone: '', rate: DEFAULT_RATE, color: COLORS[1], configured: false, autoText: true },
     ],
     // shift: { id, bossId, start, end|null, breakMs, breakStart|null, note, rate, exportId|null, paidAt|null }
     shifts: [],
     // export (a "send hours" text): { id, bossId, sentAt, shiftIds, paidAt|null }
     exports: [],
+    // texts waiting to go out through the server: { id, bossId, to, body, at, sendAfter, error }
+    outbox: [],
+    // replies from bosses, loaded from the server: { id, bossId, name, from, body, paid, at }
+    inbox: [],
+    // reply ids you've dealt with that the server hasn't been told about yet
+    ackQueue: [],
+    pushOn: false,
   };
 }
 
 function loadState() {
   try {
     const s = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (s && Array.isArray(s.bosses) && Array.isArray(s.shifts)) return Object.assign(defaultState(), s);
+    if (s && Array.isArray(s.bosses) && Array.isArray(s.shifts)) {
+      const merged = Object.assign(defaultState(), s);
+      merged.bosses.forEach((b) => { if (b.autoText === undefined) b.autoText = true; });
+      return merged;
+    }
   } catch (e) { /* fall through */ }
   return defaultState();
 }
@@ -87,8 +102,9 @@ const STATUS_LABEL = { active: 'Working', unsent: 'Not sent', sent: 'Waiting', p
 
 // Texts that were sent and still have unpaid shifts in them.
 function pendingExports(bossId) {
+  const unsentTexts = new Set((state.outbox || []).map((m) => m.exportId).filter(Boolean));
   return state.exports
-    .filter((x) => x.bossId === bossId && !x.paidAt)
+    .filter((x) => x.bossId === bossId && !x.paidAt && !unsentTexts.has(x.id))
     .map((x) => {
       const shifts = state.shifts
         .filter((s) => s.exportId === x.id && !s.paidAt && s.end != null)
@@ -173,6 +189,7 @@ const I = {
   coffee: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 8h1a4 4 0 0 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4z"/><path d="M6 2v2M10 2v2M14 2v2"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>',
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>',
+  send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4z"/></svg>',
   bell: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
 };
 
@@ -228,7 +245,7 @@ function paymentBanner(b, x) {
 function viewHome() {
   const act = activeShift();
   let h = topbar(null, '', `<button class="icon-btn" data-action="nav" data-to="#/settings" aria-label="Settings">${I.gear}</button>`);
-  h += '<h1>Shifts</h1>';
+  h += '<h1>Punchcard</h1>';
 
   if (isIOS && !isStandalone && !state.hideInstallHint) {
     h += `<div class="banner welcome">
@@ -259,10 +276,15 @@ function viewHome() {
     </button>`;
   }
 
-  for (const b of state.bosses) for (const x of pendingExports(b.id)) h += paymentBanner(b, x);
+  h += inboxBanners();
+  h += outboxBanners();
+  for (const b of state.bosses) {
+    if (hasPaidReply(b.id)) continue;
+    for (const x of pendingExports(b.id)) h += paymentBanner(b, x);
+  }
 
   h += state.bosses.map(bossCard).join('');
-  h += '<div class="foot">Works offline · your data stays on this phone</div>';
+  h += '<div class="foot">Works offline · your hours stay on this phone</div>';
   return h;
 }
 
@@ -330,7 +352,9 @@ function viewBoss(b) {
     </div>`;
   }
 
-  for (const x of pendingExports(b.id)) h += paymentBanner(b, x);
+  h += inboxBanners(b.id);
+  h += outboxBanners(b.id);
+  if (!hasPaidReply(b.id)) for (const x of pendingExports(b.id)) h += paymentBanner(b, x);
 
   // Stats
   h += `<div class="stats-grid">
@@ -422,17 +446,35 @@ function exportCandidates(b) {
   return list.sort((a, c) => a.start - c.start);
 }
 
+function shiftLines(s) {
+  const br = breakTotal(s);
+  let line = `${fmtDay(s.start)}: ${fmtTime(s.start)}–${fmtTime(s.end)}`;
+  if (br >= MIN) line += ` (${fmtDur(br)} break)`;
+  line += ` = ${fmtDur(worked(s))}, ${fmtMoney(earned(s))}`;
+  const out = [line];
+  if (s.note && s.note.trim()) out.push(`   - ${s.note.trim().replace(/\s*\n\s*/g, '; ')}`);
+  return out;
+}
+
+// Short text sent automatically when you clock out.
+// `list` = shifts not sent yet (usually just the one you finished).
+function buildClockOutMessage(b, list) {
+  const lines = [`Hi ${firstName(b.name)}! I just clocked out.`, ''];
+  for (const s of list) lines.push(...shiftLines(s));
+  const earlier = state.shifts.filter((x) => x.bossId === b.id && x.end != null && !x.paidAt && x.exportId);
+  const nowAmt = sumEarned(list);
+  const earlierAmt = sumEarned(earlier);
+  if (list.length > 1 || earlierAmt > 0) lines.push('');
+  if (list.length > 1) lines.push(`Total: ${fmtDur(sumWorked(list))} = ${fmtMoney(nowAmt)}`);
+  if (earlierAmt > 0) lines.push(`Plus ${fmtMoney(earlierAmt)} from before = ${fmtMoney(nowAmt + earlierAmt)} total owed`);
+  lines.push('', "Reply PAID once you've paid. Thanks!");
+  return lines.join('\n');
+}
+
 function buildMessage(b, list) {
   if (!list.length) return '';
   const lines = [`Hi ${firstName(b.name)}! Here are my hours for ${fmtRange(list[0].start, list[list.length - 1].start)}:`, ''];
-  for (const s of list) {
-    const br = breakTotal(s);
-    let line = `${fmtDay(s.start)}: ${fmtTime(s.start)}–${fmtTime(s.end)}`;
-    if (br >= MIN) line += ` (${fmtDur(br)} break)`;
-    line += ` = ${fmtDur(worked(s))}, ${fmtMoney(earned(s))}`;
-    lines.push(line);
-    if (s.note && s.note.trim()) lines.push(`   - ${s.note.trim().replace(/\s*\n\s*/g, '; ')}`);
-  }
+  for (const s of list) lines.push(...shiftLines(s));
   const total = sumWorked(list);
   const rates = [...new Set(list.map((s) => Number(s.rate)))];
   lines.push('');
@@ -492,13 +534,18 @@ function viewExport(b) {
       <textarea class="input big" id="msgText" rows="12">${esc(exportUI.text)}</textarea>
       <div class="hint" style="margin-top:8px">You can edit the text before sending.</div>
       <div class="stack">
-        <button class="btn primary" data-action="exportSms">${I.msg}Open in Messages</button>
+        ${connected()
+          ? `<button class="btn primary" data-action="exportServer">${I.send}Send to ${esc(firstName(b.name))}</button>
+             <button class="btn" data-action="exportSms">${I.msg}Send from my number instead</button>`
+          : `<button class="btn primary" data-action="exportSms">${I.msg}Open in Messages</button>`}
         <div class="btn-row" style="margin-top:10px">
           <button class="btn" data-action="exportShare">${I.share}Share…</button>
           <button class="btn" data-action="exportCopy">${I.copy}Copy</button>
         </div>
       </div>
-      <div class="hint" style="margin-top:14px">After you send, these shifts show as <b>Waiting</b> until you mark them paid.</div>`;
+      <div class="hint" style="margin-top:14px">${connected()
+        ? `<b>Send</b> texts ${esc(firstName(b.name))} right away from your Punchcard number. When they reply PAID, you'll get a notification.`
+        : 'Want one-tap sending? Turn on <b>Auto-texting</b> in Settings.'} After you send, these shifts show as <b>Waiting</b> until you mark them paid.</div>`;
   }
   return h;
 }
@@ -514,12 +561,21 @@ function markSent(b, list) {
   state.exports.push(x);
   pruneExports();
   save();
-  return () => {
+  const undo = () => {
     for (const [s, prev] of before) s.exportId = prev;
     state.exports = state.exports.filter((e) => e.id !== x.id);
     save();
     render();
   };
+  undo.exportId = x.id;
+  return undo;
+}
+
+// Un-mark shifts that were tied to a text that never went out.
+function unmarkExport(exportId) {
+  if (!exportId) return;
+  for (const s of state.shifts) if (s.exportId === exportId && !s.paidAt) s.exportId = null;
+  pruneExports();
 }
 
 // Drop sent-text records that no longer have any shifts pointing at them.
@@ -531,6 +587,240 @@ function pruneExports() {
 function afterSent(b, list, undo) {
   go(`#/boss/${b.id}`);
   setTimeout(() => toast(`Marked ${list.length} shift${list.length === 1 ? '' : 's'} as sent`, 'Undo', undo), 300);
+}
+
+/* ---------- Texting server ---------- */
+let token = localStorage.getItem(TOKEN_KEY);
+let serverInfo = null; // { texting, push, from } once loaded
+const connected = () => !!token;
+
+async function api(path, { method = 'GET', body } = {}) {
+  let res;
+  try {
+    res = await fetch('/api' + path, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+    });
+  } catch (e) {
+    throw Object.assign(new Error("You're offline"), { offline: true });
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && path !== '/login') setToken(null);
+    throw Object.assign(new Error(data.error || `Server error ${res.status}`), { status: res.status });
+  }
+  return data;
+}
+
+function setToken(t) {
+  token = t || null;
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+  if (!token) serverInfo = null;
+  // The notification handler (sw.js) can't read localStorage, so give it a copy.
+  if ('caches' in window) {
+    caches.open('punchcard-auth')
+      .then((c) => (token ? c.put('/__token', new Response(token)) : c.delete('/__token')))
+      .catch(() => {});
+  }
+}
+
+async function loadServerInfo() {
+  if (!token) return;
+  try { serverInfo = await api('/status'); } catch (e) { /* offline */ }
+}
+
+// The server needs boss names + numbers to know who replied.
+async function syncBosses() {
+  if (!token) return;
+  try {
+    await api('/bosses', { method: 'POST', body: { bosses: state.bosses.map(({ id, name, phone }) => ({ id, name, phone })) } });
+  } catch (e) { /* will retry next time */ }
+}
+
+function normPhone(p) {
+  const raw = String(p || '').trim();
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (raw.startsWith('+')) return '+' + digits;
+  if (digits.length === 10) return '+1' + digits;
+  return '+' + digits;
+}
+
+function queueText(b, body, { delay = 0, exportId = null } = {}) {
+  const now = Date.now();
+  const msg = { id: uid(), bossId: b.id, to: b.phone, body, at: now, sendAfter: now + delay, exportId, error: null };
+  state.outbox.push(msg);
+  save();
+  flushOutbox();
+  return msg;
+}
+
+function dropQueued(id, { unmark = true } = {}) {
+  const msg = state.outbox.find((m) => m.id === id);
+  if (!msg) return false;
+  state.outbox = state.outbox.filter((m) => m.id !== id);
+  if (unmark) unmarkExport(msg.exportId);
+  save();
+  return true;
+}
+
+let flushing = false;
+let flushTimer = null;
+async function flushOutbox() {
+  if (flushing || !token) return;
+  flushing = true;
+  clearTimeout(flushTimer);
+  let changed = false;
+  try {
+    for (const msg of [...state.outbox]) {
+      if (msg.sendAfter > Date.now()) continue;
+      if (!state.outbox.includes(msg)) continue; // cancelled meanwhile
+      try {
+        await api('/send', { method: 'POST', body: { id: msg.id, to: msg.to, body: msg.body } });
+        state.outbox = state.outbox.filter((m) => m.id !== msg.id);
+        changed = true;
+        const b = bossById(msg.bossId);
+        toast(`Texted ${b ? firstName(b.name) : 'your boss'} ✓`);
+      } catch (e) {
+        if (e.offline) break;
+        msg.error = e.message;
+        changed = true;
+      }
+    }
+  } finally {
+    flushing = false;
+    if (changed) { save(); renderSoft(); }
+    const next = state.outbox.filter((m) => !m.error && m.sendAfter > Date.now()).map((m) => m.sendAfter);
+    if (next.length) flushTimer = setTimeout(flushOutbox, Math.min(...next) - Date.now() + 50);
+  }
+}
+
+async function syncInbox() {
+  if (!token) return;
+  try {
+    if (state.ackQueue.length) {
+      await api('/inbox/ack', { method: 'POST', body: { ids: state.ackQueue } });
+      state.ackQueue = [];
+      save();
+    }
+    const { inbox } = await api('/inbox');
+    const next = (inbox || []).filter((m) => !state.ackQueue.includes(m.id));
+    if (JSON.stringify(next) !== JSON.stringify(state.inbox)) {
+      state.inbox = next;
+      save();
+      renderSoft();
+    }
+  } catch (e) { /* offline */ }
+}
+
+function ackInbox(ids) {
+  state.inbox = state.inbox.filter((m) => !ids.includes(m.id));
+  state.ackQueue.push(...ids);
+  save();
+  render();
+  syncInbox();
+}
+
+const bossForMsg = (m) => bossById(m.bossId) || state.bosses.find((b) => b.phone && normPhone(b.phone) === m.from);
+
+// What a "PAID" reply should mark as paid: shifts already sent, or else everything unpaid.
+function paidTarget(b) {
+  const done = state.shifts.filter((s) => s.bossId === b.id && s.end != null && !s.paidAt);
+  const waiting = done.filter((s) => s.exportId);
+  return waiting.length ? waiting : done;
+}
+
+function inboxBanners(bossId) {
+  return state.inbox
+    .filter((m) => !bossId || (bossForMsg(m) || {}).id === bossId)
+    .map((m) => {
+      const b = bossForMsg(m);
+      const name = b ? firstName(b.name) : m.name;
+      if (m.paid) {
+        const owed = b ? paidTarget(b) : [];
+        return `<div class="banner" style="--c:var(--green)">
+          <div class="grow">
+            <div class="t">💵 ${esc(name)} says you got paid</div>
+            <div class="s">“${esc(m.body)}”${owed.length ? ` · mark ${fmtMoney(sumEarned(owed))} as paid?` : ''}</div>
+          </div>
+          <div class="banner-btns">
+            ${owed.length ? `<button class="btn sm primary" data-action="confirmInboxPaid" data-id="${m.id}">Yes, paid</button>` : ''}
+            <button class="btn sm" data-action="ackInbox" data-id="${m.id}">${owed.length ? 'Not yet' : 'OK'}</button>
+          </div>
+        </div>`;
+      }
+      return `<div class="banner" style="--c:${b ? b.color : 'var(--blue)'}">
+        <div class="grow"><div class="t">💬 ${esc(name)} replied</div><div class="s">“${esc(m.body)}”</div></div>
+        <button class="btn sm" data-action="ackInbox" data-id="${m.id}">OK</button>
+      </div>`;
+    })
+    .join('');
+}
+
+function outboxBanners(bossId) {
+  return state.outbox
+    .filter((m) => !bossId || m.bossId === bossId)
+    .map((m) => {
+      const b = bossById(m.bossId);
+      const name = esc(b ? firstName(b.name) : 'your boss');
+      if (m.error) {
+        return `<div class="banner" style="--c:var(--red)">
+          <div class="grow"><div class="t">Text to ${name} didn't send</div><div class="s">${esc(m.error)}</div></div>
+          <div class="banner-btns">
+            <button class="btn sm primary" data-action="retryText" data-id="${m.id}">Retry</button>
+            <button class="btn sm" data-action="deleteText" data-id="${m.id}">Delete</button>
+          </div>
+        </div>`;
+      }
+      const waiting = m.sendAfter > Date.now();
+      const label = waiting ? `Texting ${name} in a few seconds…` : navigator.onLine ? `Sending text to ${name}…` : `Text to ${name} will send when you're back online`;
+      return `<div class="banner" style="--c:var(--blue)">
+        <div class="grow"><div class="t">${label}</div></div>
+        ${waiting || !navigator.onLine ? `<button class="btn sm" data-action="deleteText" data-id="${m.id}">Cancel</button>` : ''}
+      </div>`;
+    })
+    .join('');
+}
+
+const hasPaidReply = (bossId) => state.inbox.some((m) => m.paid && (bossForMsg(m) || {}).id === bossId);
+
+function b64uToBytes(s) {
+  const padded = s + '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+function serverSettingsHtml() {
+  if (!connected()) {
+    return `<h2>Auto-texting</h2><div class="card">
+      <div class="sub" style="margin-bottom:12px">Sign in to your Punchcard server to text bosses with one tap, text them automatically when you clock out, and get a notification when they reply PAID.</div>
+      <form data-form="login">
+        <input class="input" type="password" name="password" placeholder="Server password" autocomplete="current-password" required>
+        <button class="btn primary" style="margin-top:10px" type="submit">Sign in</button>
+      </form>
+    </div>`;
+  }
+  const s = serverInfo;
+  const texting = !s ? 'Checking…' : s.texting ? `Ready · texts come from ${esc(s.from)}` : '<span style="color:var(--orange)">Not set up yet. Add your Twilio keys to the server.</span>';
+  return `<h2>Auto-texting</h2><div class="card">
+    <div class="sub" style="margin-bottom:12px"><b style="color:var(--text)">Signed in ✓</b><br>Texting: ${texting}<br>Notifications: ${state.pushOn ? 'On' : 'Off'}</div>
+    <div class="stack">
+      ${state.pushOn
+        ? '<button class="btn" data-action="testPush">Send a test notification</button>'
+        : `<button class="btn primary" style="--c:var(--blue)" data-action="enablePush">${I.bell}Turn on notifications</button>`}
+      <button class="btn danger" data-action="signOut">Sign out</button>
+    </div>
+  </div>`;
+}
+
+// Re-render without yanking away something you're in the middle of.
+function renderSoft() {
+  if (sheetRoot.innerHTML) return;
+  if (document.activeElement && document.activeElement.id === 'msgText') return;
+  render();
 }
 
 /* ---------- Settings ---------- */
@@ -545,10 +835,11 @@ function viewSettings() {
     </button>`).join('');
   h += '</div>';
 
-  h += `<h2>Paid notifications</h2><div class="card tight">
+  h += serverSettingsHtml();
+  h += `<div class="card tight" style="margin-top:12px">
     <button class="list-item" data-action="nav" data-to="#/help">
       <div class="avatar" style="--c:var(--orange)">${I.bell}</div>
-      <div class="grow"><div class="t">Get pinged when a boss texts "PAID"</div><div class="s">One-time setup in the Shortcuts app</div></div>
+      <div class="grow"><div class="t">How PAID replies work</div><div class="s">And how to get pinged for texts from your own number</div></div>
       <span style="color:var(--muted)">${I.chev}</span>
     </button></div>`;
 
@@ -561,7 +852,7 @@ function viewSettings() {
   </div>`;
 
   h += `<h2>Danger zone</h2><button class="btn danger" data-action="eraseAll">Erase all data</button>`;
-  h += `<div class="foot">Shift Tracker v${APP_VERSION} · works offline</div>`;
+  h += `<div class="foot">Punchcard v${APP_VERSION} · works offline</div>`;
   return h;
 }
 
@@ -570,8 +861,14 @@ function viewHelp() {
   const b0 = names[0] || 'Mike';
   let h = topbar('#/settings', 'Settings');
   h += '<h1 style="font-size:30px">Get pinged when you\'re paid</h1>';
-  h += `<div class="card" style="--c:var(--orange)">
-    <p style="margin-top:0">Apple doesn't let web apps read your texts, but the free <b>Shortcuts</b> app that comes with your iPhone can watch for a boss's reply. Every text this app sends ends with <span class="code-ish">Reply PAID once you've sent it</span>, so your boss knows what to say.</p>
+  h += `<h2>Texts sent with Punchcard's Send button</h2>
+  <div class="card" style="--c:var(--green)">
+    <p style="margin:0">These come from your Punchcard number and end with <span class="code-ish">Reply PAID once you've paid</span>. When ${b0} replies, Punchcard gets the reply, your phone gets a notification, and you'll see <b>"${b0} says you got paid"</b> in the app. Tap <b>Yes, paid</b> to mark those shifts paid. Any other reply shows up in the app too, so you never miss one.</p>
+    <p style="margin-bottom:0">${connected() ? (state.pushOn ? 'Notifications are <b>on</b>. ✓' : 'Turn on notifications in <b>Settings → Auto-texting</b>.') : 'Sign in under <b>Settings → Auto-texting</b> to use this.'}</p>
+  </div>
+  <h2>Texts sent from your own number</h2>
+  <div class="card" style="--c:var(--orange)">
+    <p style="margin-top:0">If you use <b>Send from my number</b>, the reply goes to your own Messages app, which Punchcard can't read. The free <b>Shortcuts</b> app can watch for it instead.</p>
     <p style="margin-bottom:0">Set it up once for each boss:</p>
   </div>
   <div class="card" style="--c:var(--orange)">
@@ -581,12 +878,12 @@ function viewHelp() {
       <li>Tap <b>Sender</b> and pick <b>${b0}</b>. Tap <b>Message Contains</b> and type <span class="code-ish">paid</span>.</li>
       <li>Choose <b>Run Immediately</b>, then tap <b>Next</b>.</li>
       <li>Tap <b>New Blank Automation</b>, then <b>Add Action</b>. Search for <b>Show Notification</b> and tap it.</li>
-      <li>Change the notification text to <span class="code-ish">${b0} says you got paid 💵 Open Shifts to confirm</span>, then tap <b>Done</b>.</li>
+      <li>Change the notification text to <span class="code-ish">${b0} says you got paid 💵 Open Punchcard to confirm</span>, then tap <b>Done</b>.</li>
       <li>Do the same thing for ${names[1] ? `<b>${names[1]}</b>` : 'your other boss'}.</li>
     </ol>
   </div>
   <div class="card">
-    <p style="margin:0"><b>When the notification shows up:</b> open Shifts. You'll see <b>"Did ${b0} pay you?"</b> at the top. Tap <b>Yes, paid</b> and those shifts get marked paid. You always confirm it yourself, so a text like "haven't paid yet" can't mark anything paid by mistake.</p>
+    <p style="margin:0"><b>When the notification shows up:</b> open Punchcard. You'll see <b>"Did ${b0} pay you?"</b> at the top. Tap <b>Yes, paid</b> and those shifts get marked paid. You always confirm it yourself, so a text like "haven't paid yet" can't mark anything paid by mistake.</p>
   </div>`;
   return h;
 }
@@ -667,6 +964,13 @@ function bossSheet(b) {
     <label class="field"><span>Usual hourly rate</span>
       <div class="money-input"><input class="input" type="number" inputmode="decimal" step="0.01" min="0" name="rate" value="${b.rate}" required></div></label>
     <div class="hint">New shifts start at this rate. To change the rate for one shift, tap that shift.</div>
+    <div class="card tight" style="background:var(--card-2);margin-bottom:14px">
+      <label class="check-item">
+        <input type="checkbox" name="autoText" ${b.autoText ? 'checked' : ''}>
+        <div class="grow"><div class="t">Text them when I clock out</div>
+        <div class="s">${connected() ? 'Sends a summary of the shift automatically' : 'Needs Auto-texting (Settings)'}</div></div>
+      </label>
+    </div>
     <div class="field"><span>Color</span>
       <div class="swatches">${COLORS.map((c) => `<button type="button" class="swatch ${c === b.color ? 'on' : ''}" style="--sw:${c}" data-action="pickColor" data-color="${c}" aria-label="Color ${c}"></button>`).join('')}</div>
       <input type="hidden" name="color" value="${b.color}">
@@ -723,13 +1027,121 @@ const actions = {
       s.breakStart = null;
     }
     s.end = now;
+
+    // Auto-text the boss (after a short delay, so Undo can still stop it).
+    const b = bossById(s.bossId);
+    let msg = null;
+    let undoSent = null;
+    if (connected() && b.autoText && b.phone) {
+      const unsent = state.shifts
+        .filter((x) => x.bossId === b.id && x.end != null && !x.paidAt && !x.exportId)
+        .sort((a, c) => a.start - c.start);
+      const body = buildClockOutMessage(b, unsent);
+      undoSent = markSent(b, unsent);
+      msg = queueText(b, body, { delay: SEND_DELAY, exportId: undoSent.exportId });
+    }
     save();
     render();
-    toast(`Shift saved: ${fmtDur(worked(s))} · ${fmtMoney(earned(s))}`, 'Undo', () => {
+    toast(`Shift saved: ${fmtDur(worked(s))} · ${fmtMoney(earned(s))}${msg ? ` · texting ${firstName(b.name)}` : ''}`, 'Undo', () => {
+      const stopped = msg ? dropQueued(msg.id) : false;
+      if (undoSent && stopped) undoSent();
       Object.assign(s, prev);
       save();
       render();
+      if (msg && !stopped) toast('Shift reopened, but the text already went out');
+    }, msg ? SEND_DELAY : 5000);
+  },
+
+  exportServer: () => {
+    const b = bossById(exportUI.bossId);
+    const list = exportChosen(b);
+    if (!list.length) return;
+    if (!b.phone) { toast(`Add ${firstName(b.name)}'s phone number first`); return; }
+    const text = document.getElementById('msgText').value;
+    const undo = markSent(b, list);
+    queueText(b, text, { exportId: undo.exportId });
+    go(`#/boss/${b.id}`);
+  },
+
+  retryText: (el) => {
+    const msg = state.outbox.find((m) => m.id === el.dataset.id);
+    if (!msg) return;
+    msg.error = null;
+    msg.sendAfter = 0;
+    const b = bossById(msg.bossId);
+    if (b && b.phone) msg.to = b.phone; // pick up a fixed number
+    save();
+    render();
+    flushOutbox();
+  },
+
+  deleteText: (el) => {
+    dropQueued(el.dataset.id);
+    render();
+    toast('Text cancelled');
+  },
+
+  ackInbox: (el) => ackInbox([el.dataset.id]),
+
+  confirmInboxPaid: (el) => {
+    const m = state.inbox.find((x) => x.id === el.dataset.id);
+    const b = m && bossForMsg(m);
+    if (!b) return;
+    const list = paidTarget(b);
+    const now = Date.now();
+    list.forEach((s) => { s.paidAt = now; });
+    const touched = state.exports.filter((x) => x.bossId === b.id && !x.paidAt);
+    touched.forEach((x) => {
+      if (!state.shifts.some((s) => s.exportId === x.id && !s.paidAt)) x.paidAt = now;
     });
+    // Clear every PAID reply from this boss, not just this one.
+    const ids = state.inbox.filter((x) => x.paid && (bossForMsg(x) || {}).id === b.id).map((x) => x.id);
+    ackInbox(ids);
+    toast(`Marked ${fmtMoney(sumEarned(list))} as paid 🎉`);
+  },
+
+  enablePush: async () => {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      toast(isIOS && !isStandalone ? 'Open Punchcard from your home screen first, then try again' : "Notifications aren't supported here");
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        toast('Notifications are blocked. Turn them on in iPhone Settings → Notifications → Punchcard');
+        return;
+      }
+      const { key } = await api('/push/key');
+      if (!key) { toast("The server's notification key isn't set up"); return; }
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
+      await api('/push/subscribe', { method: 'POST', body: sub.toJSON() });
+      state.pushOn = true;
+      save();
+      render();
+      toast('Notifications on ✓');
+    } catch (e) {
+      toast("Couldn't turn on notifications: " + e.message);
+    }
+  },
+
+  testPush: async () => {
+    try {
+      const r = await api('/push/test', { method: 'POST' });
+      toast(r.sent ? 'Test sent. It should pop up in a few seconds.' : 'No phone is signed up for notifications. Tap Turn on notifications again.');
+      if (!r.sent && !r.devices) { state.pushOn = false; save(); render(); }
+    } catch (e) {
+      toast(e.message);
+    }
+  },
+
+  signOut: () => {
+    if (!confirm('Sign out of auto-texting on this phone? Your hours stay saved.')) return;
+    setToken(null);
+    state.pushOn = false;
+    save();
+    render();
   },
 
   editShift: (el) => shiftSheet(shiftById(el.dataset.id)),
@@ -840,11 +1252,11 @@ const actions = {
 
   backup: async () => {
     const data = JSON.stringify({ app: 'shift-tracker', savedAt: Date.now(), state }, null, 2);
-    const name = `shift-backup-${toDateInput(Date.now())}.json`;
+    const name = `punchcard-backup-${toDateInput(Date.now())}.json`;
     const file = new File([data], name, { type: 'application/json' });
     const done = () => { state.lastBackupAt = Date.now(); save(); render(); toast('Backup saved'); };
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'Shift Tracker backup' }); done(); } catch (e) { /* cancelled */ }
+      try { await navigator.share({ files: [file], title: 'Punchcard backup' }); done(); } catch (e) { /* cancelled */ }
       return;
     }
     const a = document.createElement('a');
@@ -931,11 +1343,31 @@ const forms = {
     b.phone = String(data.get('phone') || '').trim();
     b.rate = Number.isFinite(rate) && rate >= 0 ? rate : DEFAULT_RATE;
     b.color = data.get('color') || b.color;
+    b.autoText = data.get('autoText') === 'on';
     b.configured = true;
     save();
     closeSheet();
     render();
     toast('Saved');
+    syncBosses();
+  },
+
+  login: async (f, data) => {
+    const btn = f.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    try {
+      const { token: t } = await api('/login', { method: 'POST', body: { password: data.get('password') } });
+      setToken(t);
+      await loadServerInfo();
+      syncBosses();
+      syncInbox();
+      flushOutbox();
+      render();
+      toast('Signed in ✓');
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.offline ? "Can't reach the server. Are you online?" : e.message);
+    }
   },
 };
 
@@ -970,7 +1402,7 @@ const changes = {
         render();
         toast('Backup restored');
       } catch (e) {
-        toast("That file isn't a Shift Tracker backup");
+        toast("That file isn't a Punchcard backup");
       }
     };
     reader.readAsText(file);
@@ -1022,13 +1454,30 @@ function tick() {
 setInterval(tick, 1000);
 
 // Refresh totals when you come back to the app (e.g. a new week started).
+// Also send queued texts and check for boss replies.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !sheetRoot.innerHTML && route().name !== 'export') render();
+  if (document.visibilityState !== 'visible') return;
+  if (!sheetRoot.innerHTML && route().name !== 'export') render();
+  flushOutbox();
+  syncInbox();
 });
+window.addEventListener('online', () => { flushOutbox(); syncInbox(); renderSoft(); });
+window.addEventListener('offline', () => renderSoft());
+// While the app is open, check for replies every minute.
+setInterval(() => { if (document.visibilityState === 'visible') syncInbox(); }, 60000);
 
 /* ---------- Offline support ---------- */
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Tapping a notification while the app is open: refresh replies.
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data === 'inbox') syncInbox(); });
 }
 
 render();
+if (token) {
+  setToken(token); // refresh the copy the notification handler uses
+  loadServerInfo().then(renderSoft);
+  syncBosses();
+  syncInbox();
+  flushOutbox();
+}

@@ -1,0 +1,18 @@
+name = "punchcard"
+main = "src/worker.js"
+compatibility_date = "2025-09-01"
+
+# The app itself (HTML, JS, icons)
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# Small key-value store for boss phone numbers, unread replies, and notification sign-ups.
+# The id is filled in by: npx wrangler kv namespace create DATA
+[[kv_namespaces]]
+binding = "DATA"
+id = "REPLACE_WITH_KV_ID"
+
+[vars]
+# Public half of the notification key (safe to share). Private half is a secret.
+VAPID_PUBLIC_KEY = "BEhxnoXh-Daemp_aYONija8mQaSa3h4p_QQKElyXy8TAkmgSiWS-aqNxHWk3qUwixoSQ-7nXaMiR1Gfd38lm9oI"

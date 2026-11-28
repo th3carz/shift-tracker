@@ -1,7 +1,7 @@
 {
-  "name": "Shift Tracker",
-  "short_name": "Shifts",
-  "description": "Track hours, pay, and payments for each boss. Works offline.",
+  "name": "Punchcard",
+  "short_name": "Punchcard",
+  "description": "Clock in, track pay for each boss, and text your hours. Works offline.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

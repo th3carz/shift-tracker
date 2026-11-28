@@ -1,2 +1,9 @@
 # Local-only tooling, not part of the app
 .claude/
+node_modules/
+.wrangler/
+
+# Secrets: never commit these
+.dev.vars
+.push-private-key.json
+*.secret.json

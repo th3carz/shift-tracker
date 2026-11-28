@@ -1,0 +1,15 @@
+{
+  "name": "punchcard",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Punchcard: clock in, track pay per boss, and text your hours.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "push-keys": "node scripts/make-push-keys.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
